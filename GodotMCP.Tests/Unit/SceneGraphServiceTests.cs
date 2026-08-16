@@ -282,9 +282,9 @@ public class SceneGraphServiceTests
 
             result.Success.Should().BeTrue();
             var props = await service.GetNodePropertiesAsync(Path.Combine(root, "scenes", "Main.tscn"), "Player/CameraRig/MainCamera");
-            props["fov"].Should().Be("60");
-            props["current"].Should().Be("true");
-            props["near"].Should().Be("0.1");
+            props.Should().Contain(p => p.Name == "fov" && p.Value == "60");
+            props.Should().Contain(p => p.Name == "current" && p.Value == "true");
+            props.Should().Contain(p => p.Name == "near" && p.Value == "0.1");
         }
         finally
         {

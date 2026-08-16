@@ -239,7 +239,7 @@ public sealed class SceneGraphService(
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyDictionary<string, string>> GetNodePropertiesAsync(string scenePath, string nodePath, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<NodePropertyInfo>> GetNodePropertiesAsync(string scenePath, string nodePath, CancellationToken cancellationToken = default)
     {
         var scene = await ReadSceneAsync(scenePath, cancellationToken).ConfigureAwait(false);
         var index = SceneNodePathIndex.Build(scene);
@@ -252,7 +252,8 @@ public sealed class SceneGraphService(
 
         return target.Node.Properties
             .OrderBy(x => x.Key, Comparer)
-            .ToDictionary(x => x.Key, x => x.Value, Comparer);
+            .Select(x => new NodePropertyInfo(x.Key, string.Empty, x.Value))
+            .ToList();
     }
 
     /// <inheritdoc />

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using GodotMCP.Core.Models;
 using GodotMCP.Infrastructure.Services;
 
 namespace GodotMCP.Tests.Integration;
@@ -180,10 +181,10 @@ public class SceneGraphToolsTests
                 "Player/CameraRig/MainCamera");
 
             result.Success.Should().BeTrue();
-            var properties = (Dictionary<string, string>)result.Data!;
-            properties.Should().ContainKey("fov");
-            properties.Should().ContainKey("near");
-            properties.Should().ContainKey("far");
+            var properties = (IReadOnlyList<NodePropertyInfo>)result.Data!;
+            properties.Should().Contain(p => p.Name == "fov");
+            properties.Should().Contain(p => p.Name == "near");
+            properties.Should().Contain(p => p.Name == "far");
         }
         finally
         {

@@ -137,3 +137,11 @@ public sealed record SceneGraphMutationResult(
     bool Success,
     string Message,
     SceneGraphNodeInfo? Node = null);
+
+/// <summary>
+/// Represents a property of a node with its name, type and value.
+/// </summary>
+public sealed record NodePropertyInfo(
+    string Name,
+    string Type,
+    string Value);

@@ -1,3 +1,18 @@
+# [1.12.0] - 2026-08-16
+
+### Added
+- Main-first blueprint tools: `initialize_project`, `create_actor`, and `create_spawnable`.
+- Language (`gd`/`cs`) and game dimension (`2d`/`3d`) options for blueprint scaffolding, with project metadata defaults.
+- Default main scene + `run/main_scene` wiring during project creation.
+- Spawnable off-screen cleanup via `VisibleOnScreenNotifier2D`/`VisibleOnScreenNotifier3D`.
+
+### Fixed
+- Generated `.tscn`/script files from blueprint tools were malformed (resource ordering, `load_steps`, language/dimension mismatches, orphaned collision shapes, and invalid Main signal wiring).
+- Actor registration into `Main.tscn` now uses real PackedScene instancing instead of empty placeholder nodes.
+
+### Changed
+- Project version updated to 1.12.0.
+
 # [1.7.2] - 2026-04-28
 
 ### Changed

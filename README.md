@@ -18,9 +18,10 @@ Key features
 - Camera tooling (list/create/update/validate across scenes)
 - Scene Graph tooling (list/add/remove/move/rename nodes and inspect/update properties)
 - Resource Pipeline tooling (read/write/update/remove properties on .tres/.res assets, and list resources with new generic resource enumeration tool)
-## 1.6.5 Highlights
+## 1.12.0 Highlights
 
-- Added: Generic resource listing tool (`ResourceListAsync`) for `.tres` and `.res` files, with directory and type filters.
+- Added: Main-first blueprint tools (`initialize_project`, `create_actor`, `create_spawnable`) with language (`gd`/`cs`) and dimension (`2d`/`3d`) options.
+- Fixed: Generated Godot scene/script scaffolding formatting and structural corruption issues.
 
 - UI tooling (list/add controls, apply layout presets, and update control properties)
 - Lighting tooling (list/create/update/validate light nodes across scenes)

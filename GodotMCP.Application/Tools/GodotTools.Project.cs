@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using GodotMCP.Core.Interfaces;
 using GodotMCP.Core.Models;
@@ -11,6 +13,8 @@ namespace GodotMCP.Application.Tools;
 
 public static partial class GodotTools
 {
+    private const string ProjectMetadataFileName = ".gdmcp-meta.json";
+
     /// <summary>
     /// Creates a new Godot project structure and minimal <c>project.godot</c> file.
     /// </summary>
@@ -121,12 +125,133 @@ project/assembly_name="{{projectName}}"
     private static Task WriteDefaultMainSceneAsync(string baseDir, string sceneRelativePath, CancellationToken cancellationToken = default)
     {
         var scenePath = Path.Combine(baseDir, sceneRelativePath.Replace('/', Path.DirectorySeparatorChar));
-        var mainSceneText = """
-[gd_scene format=3]
+        var scene = new TscnBuilder();
+        scene.AddNode("Main", "Node2D");
+        return File.WriteAllTextAsync(scenePath, scene.Build(), cancellationToken);
+    }
 
-[node name="Main" type="Node2D"]
-""";
-        return File.WriteAllTextAsync(scenePath, mainSceneText, cancellationToken);
+    /// <summary>
+    /// Builds Godot 4 <c>.tscn</c> text with resource blocks emitted before node blocks and an accurate load step count.
+    /// </summary>
+    private sealed class TscnBuilder
+    {
+        private readonly List<string> _extResources = new();
+        private readonly List<string> _subResources = new();
+        private readonly List<string> _nodes = new();
+
+        public string AddExtResource(string type, string resPath)
+        {
+            var id = (_extResources.Count + 1).ToString(CultureInfo.InvariantCulture);
+            _extResources.Add($"[ext_resource type=\"{type}\" path=\"{resPath}\" id=\"{id}\"]");
+            return id;
+        }
+
+        public string AddSubResource(string type)
+        {
+            var id = (_subResources.Count + 1).ToString(CultureInfo.InvariantCulture);
+            _subResources.Add($"[sub_resource type=\"{type}\" id=\"{id}\"]");
+            return id;
+        }
+
+        public void AddNode(string name, string type, string? parent = null, IEnumerable<string>? properties = null)
+        {
+            var header = parent is null
+                ? $"[node name=\"{name}\" type=\"{type}\"]"
+                : $"[node name=\"{name}\" type=\"{type}\" parent=\"{parent}\"]";
+            Append(header, properties);
+        }
+
+        public void AddInstance(string name, string parent, string extResourceId, IEnumerable<string>? properties = null)
+        {
+            Append($"[node name=\"{name}\" parent=\"{parent}\" instance=ExtResource(\"{extResourceId}\")]", properties);
+        }
+
+        private void Append(string header, IEnumerable<string>? properties)
+        {
+            var block = new StringBuilder(header);
+            if (properties is not null)
+            {
+                foreach (var property in properties)
+                {
+                    block.Append('\n').Append(property);
+                }
+            }
+
+            _nodes.Add(block.ToString());
+        }
+
+        public string Build()
+        {
+            var loadSteps = _extResources.Count + _subResources.Count + 1;
+            var text = new StringBuilder();
+            text.Append("[gd_scene");
+            if (loadSteps > 1)
+            {
+                text.Append(" load_steps=").Append(loadSteps.ToString(CultureInfo.InvariantCulture));
+            }
+
+            text.Append(" format=3]\n");
+
+            // Godot writes ext_resource entries as one contiguous group, then blank-line separated blocks.
+            if (_extResources.Count > 0)
+            {
+                text.Append('\n');
+                foreach (var extResource in _extResources)
+                {
+                    text.Append(extResource).Append('\n');
+                }
+            }
+
+            foreach (var block in _subResources.Concat(_nodes))
+            {
+                text.Append('\n').Append(block).Append('\n');
+            }
+
+            return text.ToString();
+        }
+    }
+
+    private static string ToPascalIdentifier(string value)
+    {
+        var cleaned = new StringBuilder();
+        foreach (var ch in value)
+        {
+            if (char.IsLetterOrDigit(ch) || ch == '_')
+            {
+                cleaned.Append(ch);
+            }
+        }
+
+        var text = cleaned.ToString();
+        if (text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (char.IsDigit(text[0]))
+        {
+            text = "_" + text;
+        }
+
+        return char.ToUpperInvariant(text[0]) + text[1..];
+    }
+
+    private static string ToSnakeIdentifier(string value)
+    {
+        var pascal = ToPascalIdentifier(value);
+        var text = new StringBuilder();
+        for (var i = 0; i < pascal.Length; i++)
+        {
+            var ch = pascal[i];
+            if (char.IsUpper(ch) && i > 0 && pascal[i - 1] != '_')
+            {
+                text.Append('_');
+            }
+
+            text.Append(char.ToLowerInvariant(ch));
+        }
+
+        return text.ToString();
     }
 
     /// <summary>
@@ -599,12 +724,22 @@ project/assembly_name="{{projectName}}"
         var projectFilePath = Path.Combine(baseDir, "project.godot");
         var existingProject = File.Exists(projectFilePath);
 
+        Directory.CreateDirectory(Path.Combine(baseDir, "scenes"));
+        Directory.CreateDirectory(Path.Combine(baseDir, "scripts"));
+        Directory.CreateDirectory(Path.Combine(baseDir, "addons"));
+
         if (existingProject)
         {
             var text = await File.ReadAllTextAsync(projectFilePath, cancellationToken).ConfigureAwait(false);
-            if (!text.Contains("run/main_scene"))
+            if (!text.Contains("run/main_scene=", StringComparison.Ordinal))
             {
                 await SetProjectConfigValueAsync(baseDir, "application", "run/main_scene", $"\"{mainSceneResPath}\"", cancellationToken).ConfigureAwait(false);
+            }
+
+            // C# projects need [dotnet]/assembly_name even when project.godot already exists.
+            if (lang == "cs" && !text.Contains("[dotnet]", StringComparison.Ordinal))
+            {
+                await SetProjectConfigValueAsync(baseDir, "dotnet", "project/assembly_name", $"\"{effectiveName}\"", cancellationToken).ConfigureAwait(false);
             }
         }
         else
@@ -620,87 +755,79 @@ project/assembly_name="{{projectName}}"
 
                 config/name="{effectiveName}"
                 run/main_scene="{mainSceneResPath}"{dotnetSection}
+
                 """;
-            Directory.CreateDirectory(Path.Combine(baseDir, "scenes"));
-            Directory.CreateDirectory(Path.Combine(baseDir, "scripts"));
-            Directory.CreateDirectory(Path.Combine(baseDir, "addons"));
             await File.WriteAllTextAsync(projectFilePath, content, cancellationToken).ConfigureAwait(false);
         }
 
         var mainScenePath = Path.Combine(baseDir, mainSceneRelativePath.Replace('/', Path.DirectorySeparatorChar));
         var rootType = dim == "2d" ? "Node2D" : "Node3D";
-        var levelType = dim == "2d" ? "Node2D" : "Node3D";
-        var obstacleType = dim == "2d" ? "Node2D" : "Node3D";
 
-        string mainSceneContent;
-        if (dim == "2d")
+        var mainScene = new TscnBuilder();
+        var mainScriptId = mainScene.AddExtResource("Script", $"res://{mainScriptPath}");
+        string? uiScriptId = null;
+        if (includeUi)
         {
-            mainSceneContent = """
-                [gd_scene load_steps=2 format=3]
-
-                [ext_resource type="Script" path="res://scripts/Main.gd" id="1"]
-
-                [node name="Main" type="Node2D"]
-                script = ExtResource("1")
-
-                [node name="Level" type="Node2D" parent="."]
-
-                [node name="ObstacleContainer" type="Node2D" parent="."]
-                """;
+            uiScriptId = mainScene.AddExtResource("Script", lang == "gd" ? "res://scripts/UiManager.gd" : "res://scripts/UiManager.cs");
         }
-        else
-        {
-            mainSceneContent = """
-                [gd_scene load_steps=2 format=3]
 
-                [ext_resource type="Script" path="res://scripts/Main.cs" id="1"]
-
-                [node name="Main" type="Node3D"]
-                script = ExtResource("1")
-
-                [node name="Level" type="Node3D" parent="."]
-
-                [node name="ObstacleContainer" type="Node3D" parent="."]
-                """;
-        }
+        mainScene.AddNode("Main", rootType, null, new[] { $"script = ExtResource(\"{mainScriptId}\")" });
+        mainScene.AddNode("Level", rootType, ".");
+        mainScene.AddNode("ObstacleContainer", rootType, ".");
 
         if (includeUi)
         {
-            mainSceneContent += "\n\n[node name=\"Hud\" type=\"CanvasLayer\" parent=\".\"]";
+            mainScene.AddNode("Hud", "CanvasLayer", ".", new[] { $"script = ExtResource(\"{uiScriptId}\")" });
+            mainScene.AddNode("ScoreLabel", "Label", "Hud", new[]
+            {
+                "offset_left = 16.0",
+                "offset_top = 16.0",
+                "offset_right = 216.0",
+                "offset_bottom = 48.0",
+                "text = \"Score: 0\""
+            });
+            mainScene.AddNode("RestartButton", "Button", "Hud", new[]
+            {
+                "offset_left = 16.0",
+                "offset_top = 56.0",
+                "offset_right = 136.0",
+                "offset_bottom = 88.0",
+                "text = \"Restart\""
+            });
         }
 
-        if (!File.Exists(mainScenePath))
-        {
-            await File.WriteAllTextAsync(mainScenePath, mainSceneContent, cancellationToken).ConfigureAwait(false);
-        }
+        // Always rewrite Main scaffold + metadata so returned language/dimension matches on-disk state.
+        await File.WriteAllTextAsync(mainScenePath, mainScene.Build(), cancellationToken).ConfigureAwait(false);
 
         var mainScriptFullPath = Path.Combine(baseDir, mainScriptPath.Replace('/', Path.DirectorySeparatorChar));
-        var scriptContent = GenerateMainScript(lang, dim, includeUi);
-        if (!File.Exists(mainScriptFullPath))
+        await File.WriteAllTextAsync(mainScriptFullPath, GenerateMainScript(lang, dim, includeUi), cancellationToken).ConfigureAwait(false);
+
+        // Remove the alternate-language Main script so the project does not keep a stale companion file.
+        var alternateMainScript = Path.Combine(baseDir, "scripts", lang == "gd" ? "Main.cs" : "Main.gd");
+        if (File.Exists(alternateMainScript))
         {
-            await File.WriteAllTextAsync(mainScriptFullPath, scriptContent, cancellationToken).ConfigureAwait(false);
+            File.Delete(alternateMainScript);
         }
 
         if (includeUi)
         {
-            var uiManagerPath = Path.Combine(baseDir, (lang == "gd" ? "scripts/UiManager.gd" : "scripts/UiManager.cs"));
-            var uiContent = GenerateUiManagerScript(lang, dim);
-            if (!File.Exists(uiManagerPath))
+            var uiManagerPath = Path.Combine(baseDir, "scripts", lang == "gd" ? "UiManager.gd" : "UiManager.cs");
+            await File.WriteAllTextAsync(uiManagerPath, GenerateUiManagerScript(lang), cancellationToken).ConfigureAwait(false);
+
+            var alternateUiManager = Path.Combine(baseDir, "scripts", lang == "gd" ? "UiManager.cs" : "UiManager.gd");
+            if (File.Exists(alternateUiManager))
             {
-                await File.WriteAllTextAsync(uiManagerPath, uiContent, cancellationToken).ConfigureAwait(false);
+                File.Delete(alternateUiManager);
             }
         }
 
-        var metaPath = Path.Combine(baseDir, ".gdmcp-meta.json");
-        if (!File.Exists(metaPath))
+        var metaPath = Path.Combine(baseDir, ProjectMetadataFileName);
+        var meta = new Dictionary<string, string>
         {
-            var meta = new Dictionary<string, string>
-            {
-                ["language"] = lang,
-                ["gameType"] = dim
-            };
-            await File.WriteAllTextAsync(metaPath, System.Text.Json.JsonSerializer.Serialize(meta), cancellationToken).ConfigureAwait(false);
-        }
+            ["language"] = lang,
+            ["gameType"] = dim
+        };
+        await File.WriteAllTextAsync(metaPath, JsonSerializer.Serialize(meta), cancellationToken).ConfigureAwait(false);
 
         return new ToolResult(true, $"Project initialized: {effectiveName} ({dim}, {lang}). Main.tscn created with Level and ObstacleContainer.");
     }
@@ -710,13 +837,15 @@ project/assembly_name="{{projectName}}"
     /// </summary>
     [McpServerTool(Name = "create_actor"), Description("Create an actor scene and optionally instantiate it into Main.tscn. Supports player camera logic.")]
     public static async Task<ToolResult> CreateActorAsync(
+        ISceneGraphService sceneGraphService,
+        ISceneSerializer sceneSerializer,
         IGodotFileService fileService,
         IPathResolver pathResolver,
         [Description("Project directory (absolute path or path relative to the configured project root)."), Required] string projectPath,
         [Description("Actor name (used for scene file and node name)."), Required] string actorName,
         [Description("Actor role: 'player' for player-controlled, 'enemy' for AI, 'npc' for non-player character.")] string role = "enemy",
-        [Description("Script language ('gd' or 'cs'). Defaults to 'gd' or project metadata.")] string? language = null,
-        [Description("Game dimension ('2d' or '3d'). Defaults to '2d' or project metadata.")] string? gameType = null,
+        [Description("Script language ('gd' or 'cs'). Defaults to project metadata, then 'gd'.")] string? language = null,
+        [Description("Game dimension ('2d' or '3d'). Defaults to project metadata, then '2d'.")] string? gameType = null,
         [Description("Whether to create a script for this actor.")] bool createScript = true,
         [Description("Whether to instantiate this actor into Main.tscn.")] bool addToMain = true,
         CancellationToken cancellationToken = default)
@@ -726,11 +855,10 @@ project/assembly_name="{{projectName}}"
             return Invalid("projectPath and actorName are required.");
         }
 
-        var (lang, dim, foundMeta) = await LoadProjectMetadataAsync(pathResolver, fileService, projectPath, language, gameType, cancellationToken).ConfigureAwait(false);
-        if (!foundMeta)
+        var (lang, dim, modeError) = await ResolveProjectModeAsync(pathResolver, projectPath, language, gameType, cancellationToken).ConfigureAwait(false);
+        if (modeError is not null)
         {
-            lang ??= "gd";
-            dim ??= "2d";
+            return Invalid(modeError);
         }
 
         string baseDir;
@@ -743,53 +871,52 @@ project/assembly_name="{{projectName}}"
             return Invalid(ex.Message);
         }
 
+        var identifier = ToPascalIdentifier(actorName);
+        if (identifier.Length == 0)
+        {
+            return Invalid("actorName must contain at least one letter, digit or underscore.");
+        }
+
         var actorsDir = Path.Combine(baseDir, "scenes", "actors");
         Directory.CreateDirectory(actorsDir);
 
-        var actorFileName = $"{actorName}.tscn";
-        var actorScenePath = Path.Combine(actorsDir, actorFileName);
-        var nodeType = dim == "2d" ? "CharacterBody2D" : "CharacterBody3D";
+        var actorScenePath = Path.Combine(actorsDir, $"{identifier}.tscn");
+        var is2d = dim == "2d";
+        var nodeType = is2d ? "CharacterBody2D" : "CharacterBody3D";
+        var scriptExtension = lang == "gd" ? "gd" : "cs";
 
-        var sceneContent = new System.Text.StringBuilder();
-        sceneContent.AppendLine("[gd_scene load_steps=2 format=3]");
-
+        var actorScene = new TscnBuilder();
+        string? scriptId = null;
         if (createScript)
         {
-            var scriptExt = lang == "gd" ? "gd" : "cs";
-            var scriptPath = $"res://scenes/actors/{actorName}.{scriptExt}";
-            sceneContent.AppendLine($@"[ext_resource type=""Script"" path=""{scriptPath}"" id=""1""]");
+            scriptId = actorScene.AddExtResource("Script", $"res://scenes/actors/{identifier}.{scriptExtension}");
         }
 
-        var cameraType = dim == "2d" ? "Camera2D" : "Camera3D";
+        var shapeId = actorScene.AddSubResource(is2d ? "RectangleShape2D" : "BoxShape3D");
+
+        actorScene.AddNode(
+            identifier,
+            nodeType,
+            null,
+            createScript ? new[] { $"script = ExtResource(\"{scriptId}\")" } : null);
+        actorScene.AddNode(
+            is2d ? "CollisionShape2D" : "CollisionShape3D",
+            is2d ? "CollisionShape2D" : "CollisionShape3D",
+            ".",
+            new[] { $"shape = SubResource(\"{shapeId}\")" });
+
         if (role == "player")
         {
-            sceneContent.AppendLine();
-            sceneContent.AppendLine($"[node name=\"{actorName}\" type=\"{nodeType}\"]");
-            if (createScript)
-            {
-                sceneContent.AppendLine("script = ExtResource(\"1\")");
-            }
-            sceneContent.AppendLine();
-            sceneContent.AppendLine($"[node name=\"{cameraType}\" type=\"{cameraType}\" parent=\".\"]");
-        }
-        else
-        {
-            sceneContent.AppendLine();
-            sceneContent.AppendLine($"[node name=\"{actorName}\" type=\"{nodeType}\"]");
-            if (createScript)
-            {
-                sceneContent.AppendLine("script = ExtResource(\"1\")");
-            }
+            var cameraType = is2d ? "Camera2D" : "Camera3D";
+            actorScene.AddNode(cameraType, cameraType, ".");
         }
 
-        await File.WriteAllTextAsync(actorScenePath, sceneContent.ToString(), cancellationToken).ConfigureAwait(false);
+        await File.WriteAllTextAsync(actorScenePath, actorScene.Build(), cancellationToken).ConfigureAwait(false);
 
         if (createScript)
         {
-            var scriptsDir = Path.Combine(baseDir, "scenes", "actors");
-            Directory.CreateDirectory(scriptsDir);
-            var scriptPath = Path.Combine(scriptsDir, $"{actorName}.{(lang == "gd" ? "gd" : "cs")}");
-            var scriptContent = GenerateActorScript(lang!, dim!, role, actorName);
+            var scriptPath = Path.Combine(actorsDir, $"{identifier}.{scriptExtension}");
+            var scriptContent = GenerateActorScript(lang, dim, role, identifier);
             await File.WriteAllTextAsync(scriptPath, scriptContent, cancellationToken).ConfigureAwait(false);
         }
 
@@ -798,89 +925,149 @@ project/assembly_name="{{projectName}}"
             var mainScenePath = Path.Combine(baseDir, "scenes", "Main.tscn");
             if (!File.Exists(mainScenePath))
             {
-                return new ToolResult(true, $"Actor scene created at {actorScenePath}. Main.tscn not found - actor not added to Main.");
+                return new ToolResult(false, $"Actor scene created at {actorScenePath}, but Main.tscn was not found so the actor was not registered in Main.");
             }
 
-            var mainContent = await File.ReadAllTextAsync(mainScenePath, cancellationToken).ConfigureAwait(false);
-            var actorInstance = $"[node name=\"{actorName}\" type=\"{nodeType}\" parent=\"Level\"]";
-            if (!mainContent.Contains(actorInstance))
+            var instanceResult = await InstantiatePackedSceneAsync(
+                sceneGraphService,
+                fileService,
+                pathResolver,
+                sceneSerializer,
+                projectPath,
+                "scenes/Main.tscn",
+                "Level",
+                $"scenes/actors/{identifier}.tscn",
+                identifier,
+                is2d ? "Node2D" : "Node3D",
+                cancellationToken).ConfigureAwait(false);
+
+            if (!instanceResult.Success)
             {
-                mainContent += $"\n{actorInstance}\n";
-                await File.WriteAllTextAsync(mainScenePath, mainContent, cancellationToken).ConfigureAwait(false);
+                return new ToolResult(false, $"Actor scene created at {actorScenePath}, but registering it in Main.tscn failed: {instanceResult.Message}");
             }
         }
 
-        return new ToolResult(true, $"Actor '{actorName}' created at {actorScenePath}." + (addToMain ? " Added to Main.tscn/Level." : ""));
+        return new ToolResult(true, $"Actor '{identifier}' created at {actorScenePath}." + (addToMain ? " Instanced into Main.tscn/Level." : ""));
     }
 
-    private static string GenerateActorScript(string language, string gameType, string role, string actorName)
+    private static string GenerateActorScript(string language, string gameType, string role, string className)
     {
-        var className = char.ToUpper(actorName[0]) + actorName[1..];
+        var is2d = gameType == "2d";
+        var baseType = is2d ? "CharacterBody2D" : "CharacterBody3D";
+        var vectorZero = is2d ? "Vector2.ZERO" : "Vector3.ZERO";
+        var isPlayer = role == "player";
+
         if (language == "gd")
         {
-            var baseType = gameType == "2d" ? "CharacterBody2D" : "CharacterBody3D";
-            var moveFunc = gameType == "2d"
-                ? "func _physics_process(delta: float) -> void:\n    move_and_slide()"
-                : "func _physics_process(delta: float) -> void:\n    move_and_slide()";
+            var lines = new List<string>
+            {
+                $"extends {baseType}",
+                string.Empty,
+                "@export var speed: float = 300.0",
+                string.Empty,
+                "func _physics_process(_delta: float) -> void:"
+            };
 
-            var cameraFollow = role == "player"
-                ? "\nfunc _process(delta: float) -> void:\n    if has_node(\"Camera2D\"):\n        $Camera2D.position = position"
-                : "";
+            if (isPlayer)
+            {
+                lines.Add(is2d
+                    ? "\tvar direction := Input.get_vector(\"ui_left\", \"ui_right\", \"ui_up\", \"ui_down\")"
+                    : "\tvar input := Input.get_vector(\"ui_left\", \"ui_right\", \"ui_up\", \"ui_down\")");
+                lines.Add(is2d
+                    ? "\tvelocity = direction * speed"
+                    : "\tvelocity = Vector3(input.x, 0.0, input.y) * speed");
+            }
+            else
+            {
+                lines.Add($"\tvelocity = {vectorZero}");
+            }
 
-            return $"extends {baseType}\nclass_name {className}\n\n{moveFunc}{cameraFollow}\n";
+            lines.Add("\tmove_and_slide()");
+            lines.Add(string.Empty);
+            return string.Join('\n', lines);
+        }
+
+        var csharpVectorType = is2d ? "Vector2" : "Vector3";
+        var body = new List<string>
+        {
+            "using Godot;",
+            string.Empty,
+            $"public partial class {className} : {baseType}",
+            "{",
+            "    [Export] public float Speed { get; set; } = 300.0f;",
+            string.Empty,
+            "    public override void _PhysicsProcess(double delta)",
+            "    {"
+        };
+
+        if (isPlayer)
+        {
+            body.Add("        var input = Input.GetVector(\"ui_left\", \"ui_right\", \"ui_up\", \"ui_down\");");
+            body.Add(is2d
+                ? "        Velocity = input * Speed;"
+                : "        Velocity = new Vector3(input.X, 0.0f, input.Y) * Speed;");
         }
         else
         {
-            var baseType = gameType == "2d" ? "CharacterBody2D" : "CharacterBody3D";
-            var cameraFollow = role == "player"
-                ? "\n    public override void _Process(double delta)\n    {\n        var camera = GetNodeOrNull<Camera2D>(\"Camera2D\");\n        if (camera != null) camera.Position = Position;\n    }"
-                : "";
-
-            return $$"""
-                using Godot;
-
-                public partial class {{className}} : {{baseType}}
-                {
-                    public override void _PhysicsProcess(double delta)
-                    {
-                        MoveAndSlide();
-                    }{{cameraFollow}}
-                }
-                """;
+            body.Add($"        Velocity = {csharpVectorType}.Zero;");
         }
+
+        body.Add("        MoveAndSlide();");
+        body.Add("    }");
+        body.Add("}");
+        body.Add(string.Empty);
+
+        return string.Join('\n', body);
     }
 
-    private static async Task<(string? lang, string? dim, bool found)> LoadProjectMetadataAsync(
+    /// <summary>
+    /// Resolves script language and game dimension, preferring explicit arguments over stored project defaults.
+    /// </summary>
+    private static async Task<(string lang, string dim, string? error)> ResolveProjectModeAsync(
         IPathResolver pathResolver,
-        IGodotFileService fileService,
         string projectPath,
         string? explicitLang,
         string? explicitDim,
         CancellationToken cancellationToken)
     {
-        if (!string.IsNullOrEmpty(explicitLang) || !string.IsNullOrEmpty(explicitDim))
-        {
-            return (explicitLang, explicitDim, false);
-        }
+        string? metaLang = null;
+        string? metaDim = null;
 
         try
         {
             var baseDir = NormalizeProjectPath(pathResolver, projectPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            var metaPath = Path.Combine(baseDir, ".gdmcp-meta.json");
+            var metaPath = Path.Combine(baseDir, ProjectMetadataFileName);
             if (File.Exists(metaPath))
             {
                 var content = await File.ReadAllTextAsync(metaPath, cancellationToken).ConfigureAwait(false);
-                using var doc = System.Text.Json.JsonDocument.Parse(content);
+                using var doc = JsonDocument.Parse(content);
                 var root = doc.RootElement;
-                var lang = root.TryGetProperty("language", out var l) ? l.GetString() : null;
-                var dim = root.TryGetProperty("gameType", out var d) ? d.GetString() : null;
-                return (lang, dim, true);
+                metaLang = root.TryGetProperty("language", out var l) ? l.GetString() : null;
+                metaDim = root.TryGetProperty("gameType", out var d) ? d.GetString() : null;
             }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or UnauthorizedAccessException)
         {
+            // Missing or unreadable metadata falls back to defaults below.
         }
-        return (null, null, false);
+
+        var lang = Normalize(explicitLang) ?? Normalize(metaLang) ?? "gd";
+        var dim = Normalize(explicitDim) ?? Normalize(metaDim) ?? "2d";
+
+        if (lang != "gd" && lang != "cs")
+        {
+            return (lang, dim, "language must be 'gd' (GDScript) or 'cs' (C#).");
+        }
+
+        if (dim != "2d" && dim != "3d")
+        {
+            return (lang, dim, "gameType must be '2d' or '3d'.");
+        }
+
+        return (lang, dim, null);
+
+        static string? Normalize(string? value)
+            => string.IsNullOrWhiteSpace(value) ? null : value.Trim().ToLowerInvariant();
     }
 
     /// <summary>
@@ -903,11 +1090,10 @@ project/assembly_name="{{projectName}}"
             return Invalid("projectPath and spawnableName are required.");
         }
 
-        var (lang, dim, foundMeta) = await LoadProjectMetadataAsync(pathResolver, fileService, projectPath, language, gameType, cancellationToken).ConfigureAwait(false);
-        if (!foundMeta)
+        var (lang, dim, modeError) = await ResolveProjectModeAsync(pathResolver, projectPath, language, gameType, cancellationToken).ConfigureAwait(false);
+        if (modeError is not null)
         {
-            lang ??= "gd";
-            dim ??= "2d";
+            return Invalid(modeError);
         }
 
         string baseDir;
@@ -920,333 +1106,306 @@ project/assembly_name="{{projectName}}"
             return Invalid(ex.Message);
         }
 
+        var identifier = ToPascalIdentifier(spawnableName);
+        if (identifier.Length == 0)
+        {
+            return Invalid("spawnableName must contain at least one letter, digit or underscore.");
+        }
+
         var spawnablesDir = Path.Combine(baseDir, "scenes", "spawnables");
         Directory.CreateDirectory(spawnablesDir);
 
-        var spawnableFileName = $"{spawnableName}.tscn";
-        var spawnableScenePath = Path.Combine(spawnablesDir, spawnableFileName);
+        var spawnableScenePath = Path.Combine(spawnablesDir, $"{identifier}.tscn");
+        var is2d = dim == "2d";
+        var scriptExtension = lang == "gd" ? "gd" : "cs";
 
-        var areaType = dim == "2d" ? "Area2D" : "Area3D";
-        var shapeType = dim == "2d" ? "CollisionShape2D" : "CollisionShape3D";
-        var shapeResource = dim == "2d" ? "RectangleShape2D" : "BoxShape3D";
-        var notifierType = dim == "2d" ? "VisibleOnScreenNotifier2D" : "Area3D";
+        var areaType = is2d ? "Area2D" : "Area3D";
+        var shapeNodeType = is2d ? "CollisionShape2D" : "CollisionShape3D";
+        var shapeResourceType = is2d ? "RectangleShape2D" : "BoxShape3D";
+        var notifierType = is2d ? "VisibleOnScreenNotifier2D" : "VisibleOnScreenNotifier3D";
 
-        var sceneContent = new System.Text.StringBuilder();
-        sceneContent.AppendLine("[gd_scene load_steps=3 format=3]");
+        var spawnableScene = new TscnBuilder();
+        string? scriptId = null;
+        if (createScript)
+        {
+            scriptId = spawnableScene.AddExtResource("Script", $"res://scenes/spawnables/{identifier}.{scriptExtension}");
+        }
+
+        var shapeId = spawnableScene.AddSubResource(shapeResourceType);
+
+        spawnableScene.AddNode(
+            identifier,
+            areaType,
+            null,
+            createScript ? new[] { $"script = ExtResource(\"{scriptId}\")" } : null);
+        spawnableScene.AddNode(shapeNodeType, shapeNodeType, ".", new[] { $"shape = SubResource(\"{shapeId}\")" });
+        spawnableScene.AddNode(notifierType, notifierType, ".");
+
+        await File.WriteAllTextAsync(spawnableScenePath, spawnableScene.Build(), cancellationToken).ConfigureAwait(false);
 
         if (createScript)
         {
-            var scriptExt = lang == "gd" ? "gd" : "cs";
-            var scriptPath = $"res://scenes/spawnables/{spawnableName}.{scriptExt}";
-            sceneContent.AppendLine($@"[ext_resource type=""Script"" path=""{scriptPath}"" id=""1""]");
-        }
-
-        sceneContent.AppendLine();
-        sceneContent.AppendLine($"[node name=\"{spawnableName}\" type=\"{areaType}\"]");
-        if (createScript)
-        {
-            sceneContent.AppendLine("script = ExtResource(\"1\")");
-        }
-
-        sceneContent.AppendLine();
-        sceneContent.AppendLine($"[node name=\"{shapeType}\" type=\"{shapeType}\" parent=\".\"]");
-        sceneContent.AppendLine($"[sub_resource type=\"{shapeResource}\" id=\"1\"]");
-
-        if (dim == "2d")
-        {
-            sceneContent.AppendLine();
-            sceneContent.AppendLine($"[node name=\"{notifierType}\" type=\"{notifierType}\" parent=\".\"]");
-        }
-        else
-        {
-            sceneContent.AppendLine();
-            sceneContent.AppendLine("[node name=\"DespawnArea\" type=\"Area3D\" parent=\".\"]");
-            sceneContent.AppendLine("[node name=\"CollisionShape3D\" type=\"CollisionShape3D\" parent=\"DespawnArea\"]");
-            sceneContent.AppendLine("[sub_resource type=\"BoxShape3D\" id=\"2\"]");
-        }
-
-        await File.WriteAllTextAsync(spawnableScenePath, sceneContent.ToString(), cancellationToken).ConfigureAwait(false);
-
-        if (createScript)
-        {
-            var scriptsDir = Path.Combine(baseDir, "scenes", "spawnables");
-            Directory.CreateDirectory(scriptsDir);
-            var scriptPath = Path.Combine(scriptsDir, $"{spawnableName}.{(lang == "gd" ? "gd" : "cs")}");
-            var scriptContent = GenerateSpawnableScript(lang!, dim!, spawnableName);
+            var scriptPath = Path.Combine(spawnablesDir, $"{identifier}.{scriptExtension}");
+            var scriptContent = GenerateSpawnableScript(lang, dim, identifier);
             await File.WriteAllTextAsync(scriptPath, scriptContent, cancellationToken).ConfigureAwait(false);
         }
 
+        var wired = false;
         if (wireToMain)
         {
-            var mainScriptPath = Path.Combine(baseDir, "scripts", $"Main.{(lang == "gd" ? "gd" : "cs")}");
+            var mainScriptPath = Path.Combine(baseDir, "scripts", $"Main.{scriptExtension}");
             if (File.Exists(mainScriptPath))
             {
                 var mainContent = await File.ReadAllTextAsync(mainScriptPath, cancellationToken).ConfigureAwait(false);
-                var exportVar = $"var {spawnableName}_scene: PackedScene";
-                if (!mainContent.Contains(exportVar))
+                var updated = InjectSpawnableExport(mainContent, lang, identifier);
+                if (updated is not null)
                 {
-                    if (lang == "gd")
-                    {
-                        var insertPos = mainContent.IndexOf("extends");
-                        if (insertPos >= 0)
-                        {
-                            insertPos = mainContent.IndexOf('\n', insertPos) + 1;
-                            mainContent = mainContent.Insert(insertPos, $"\n@export var {spawnableName}_scene: PackedScene\n");
-                        }
-                    }
-                    else
-                    {
-                        var insertPos = mainContent.IndexOf("public partial class");
-                        if (insertPos >= 0)
-                        {
-                            insertPos = mainContent.IndexOf('\n', insertPos) + 1;
-                            mainContent = mainContent.Insert(insertPos, $"    [Export] public PackedScene {spawnableName}Scene;\n");
-                        }
-                    }
-                    await File.WriteAllTextAsync(mainScriptPath, mainContent, cancellationToken).ConfigureAwait(false);
+                    await File.WriteAllTextAsync(mainScriptPath, updated, cancellationToken).ConfigureAwait(false);
+                    wired = true;
                 }
             }
         }
 
-        return new ToolResult(true, $"Spawnable '{spawnableName}' created at {spawnableScenePath}." + (wireToMain ? $" PackedScene export added to Main script." : ""));
+        return new ToolResult(true, $"Spawnable '{identifier}' created at {spawnableScenePath}." + (wired ? " PackedScene export added to Main script." : ""));
     }
 
-    private static string GenerateSpawnableScript(string language, string gameType, string spawnableName)
+    /// <summary>
+    /// Inserts a PackedScene export for a spawnable into the main script, returning <c>null</c> when already present.
+    /// </summary>
+    private static string? InjectSpawnableExport(string mainScript, string language, string identifier)
     {
-        var className = char.ToUpper(spawnableName[0]) + spawnableName[1..];
+        var normalized = mainScript.Replace("\r\n", "\n");
+
         if (language == "gd")
         {
-            var baseType = gameType == "2d" ? "Area2D" : "Area3D";
-            var onScreenExit = gameType == "2d"
-                ? "func _on_visible_on_screen_exited() -> void:\n    queue_free()"
-                : """
-                func _on_despawn_area_entered(area: Area3D) -> void:
-                    if area.name == "DespawnArea":
-                        queue_free()
-                """;
+            var exportLine = $"@export var {ToSnakeIdentifier(identifier)}_scene: PackedScene";
+            if (normalized.Contains(exportLine, StringComparison.Ordinal))
+            {
+                return null;
+            }
 
-            var signalConnect = gameType == "2d"
-                ? "$VisibleOnScreenNotifier2D.screen_exited.connect(_on_visible_on_screen_exited)"
-                : "$DespawnArea.area_entered.connect(_on_despawn_area_entered)";
+            var extendsIndex = normalized.IndexOf("extends ", StringComparison.Ordinal);
+            if (extendsIndex < 0)
+            {
+                return null;
+            }
 
-            return $"""
-                extends {baseType}
-                class_name {className}
+            var lineEnd = normalized.IndexOf('\n', extendsIndex);
+            if (lineEnd < 0)
+            {
+                return normalized + "\n\n" + exportLine + "\n";
+            }
 
-                func _ready() -> void:
-                    {signalConnect}
-
-                {onScreenExit}
-                """;
+            return normalized.Insert(lineEnd + 1, "\n" + exportLine + "\n");
         }
-        else
+
+        var property = $"[Export] public PackedScene {identifier}Scene {{ get; set; }}";
+        if (normalized.Contains($"PackedScene {identifier}Scene", StringComparison.Ordinal))
         {
-            var baseType = gameType == "2d" ? "Area2D" : "Area3D";
-            var onScreenExit = gameType == "2d"
-                ? "    private void _OnVisibleOnScreenExited()\n    {\n        QueueFree();\n    }"
-                : """
-                private void _OnDespawnAreaEntered(Area3D area)
-                {
-                    if (area.Name == "DespawnArea") QueueFree();
-                }
-                """;
-
-            var signalConnect = gameType == "2d"
-                ? "GetNode<VisibleOnScreenNotifier2D>(\"VisibleOnScreenNotifier2D\").ScreenExited += _OnVisibleOnScreenExited;"
-                : "GetNode<Area3D>(\"DespawnArea\").AreaEntered += _OnDespawnAreaEntered;";
-
-            return "using Godot;\n\n" +
-                $"public partial class {className} : {baseType}\n" +
-                "{\n" +
-                "    public override void _Ready()\n" +
-                "    {\n" +
-                $"        {signalConnect}\n" +
-                "    }\n" +
-                $"{onScreenExit}\n" +
-                "}\n";
+            return null;
         }
+
+        var classIndex = normalized.IndexOf("public partial class", StringComparison.Ordinal);
+        if (classIndex < 0)
+        {
+            return null;
+        }
+
+        var braceIndex = normalized.IndexOf('{', classIndex);
+        if (braceIndex < 0)
+        {
+            return null;
+        }
+
+        var afterBrace = normalized.IndexOf('\n', braceIndex);
+        if (afterBrace < 0)
+        {
+            return null;
+        }
+
+        return normalized.Insert(afterBrace + 1, "    " + property + "\n\n");
+    }
+
+    private static string GenerateSpawnableScript(string language, string gameType, string className)
+    {
+        var is2d = gameType == "2d";
+        var baseType = is2d ? "Area2D" : "Area3D";
+        var notifierType = is2d ? "VisibleOnScreenNotifier2D" : "VisibleOnScreenNotifier3D";
+
+        if (language == "gd")
+        {
+            return string.Join('\n',
+                $"extends {baseType}",
+                string.Empty,
+                "func _ready() -> void:",
+                $"\t${notifierType}.screen_exited.connect(_on_screen_exited)",
+                string.Empty,
+                "func _on_screen_exited() -> void:",
+                "\tqueue_free()",
+                string.Empty);
+        }
+
+        return string.Join('\n',
+            "using Godot;",
+            string.Empty,
+            $"public partial class {className} : {baseType}",
+            "{",
+            "    public override void _Ready()",
+            "    {",
+            $"        GetNode<{notifierType}>(\"{notifierType}\").ScreenExited += OnScreenExited;",
+            "    }",
+            string.Empty,
+            "    private void OnScreenExited()",
+            "    {",
+            "        QueueFree();",
+            "    }",
+            "}",
+            string.Empty);
     }
 
     private static string GenerateMainScript(string language, string gameType, bool includeUi)
     {
+        var is2d = gameType == "2d";
+        var rootType = is2d ? "Node2D" : "Node3D";
+
         if (language == "gd")
         {
+            var lines = new List<string>
+            {
+                $"extends {rootType}",
+                string.Empty,
+                "var score: int = 0",
+                string.Empty,
+                $"@onready var level: {rootType} = $Level",
+                $"@onready var obstacle_container: {rootType} = $ObstacleContainer"
+            };
+
             if (includeUi)
             {
-                return """
-                extends Node2D
-
-                var score: int = 0
-
-                func _ready() -> void:
-                    $ObstacleContainer.connect("obstacle_hit", _on_obstacle_hit)
-                    if has_node("Hud"):
-                        $Hud/CanvasLayer/ScoreLabel.text = "Score: 0"
-
-                func _on_obstacle_hit(obstacle: Node) -> void:
-                    score += 1
-                    if has_node("Hud"):
-                        $Hud/CanvasLayer/ScoreLabel.text = "Score: " + str(score)
-
-                func _on_restart_pressed() -> void:
-                    get_tree().reload_current_scene()
-
-                func add_spawnable(spawnable_scene: PackedScene) -> void:
-                    var instance = spawnable_scene.instantiate()
-                    $ObstacleContainer.add_child(instance)
-
-                func get_level() -> Node2D:
-                    return $Level as Node2D
-                """;
+                lines.Add("@onready var hud: CanvasLayer = $Hud");
+                lines.Add(string.Empty);
+                lines.Add("func _ready() -> void:");
+                lines.Add("\tset_score(0)");
             }
-            return """
-                extends Node2D
 
-                func _ready() -> void:
-                    $ObstacleContainer.connect("obstacle_hit", _on_obstacle_hit)
+            lines.Add(string.Empty);
+            lines.Add("func add_spawnable(spawnable_scene: PackedScene) -> Node:");
+            lines.Add("\tvar instance := spawnable_scene.instantiate()");
+            lines.Add("\tobstacle_container.add_child(instance)");
+            lines.Add("\treturn instance");
+            lines.Add(string.Empty);
+            lines.Add("func set_score(value: int) -> void:");
+            lines.Add("\tscore = value");
+            if (includeUi)
+            {
+                lines.Add("\thud.update_score(score)");
+            }
 
-                func _on_obstacle_hit(obstacle: Node) -> void:
-                    pass
-
-                func add_spawnable(spawnable_scene: PackedScene) -> void:
-                    var instance = spawnable_scene.instantiate()
-                    $ObstacleContainer.add_child(instance)
-
-                func get_level() -> Node2D:
-                    return $Level as Node2D
-                """;
+            lines.Add(string.Empty);
+            return string.Join('\n', lines);
         }
-        else
+
+        var body = new List<string>
         {
-            if (includeUi)
-            {
-                return """
-                using Godot;
+            "using Godot;",
+            string.Empty,
+            $"public partial class Main : {rootType}",
+            "{",
+            "    private int _score;",
+            string.Empty,
+            $"    public {rootType} Level {{ get; private set; }}",
+            string.Empty,
+            $"    public {rootType} ObstacleContainer {{ get; private set; }}",
+            string.Empty
+        };
 
-                public partial class Main : Node2D
-                {
-                    private int _score = 0;
-
-                    public override void _Ready()
-                    {
-                        var obstacleContainer = GetNode<Node>("ObstacleContainer");
-                        obstacleContainer.Connect("obstacle_hit", Callable.From(_OnObstacleHit));
-                        var hud = GetNodeOrNull<Node2D>("Hud");
-                        if (hud != null)
-                        {
-                            var label = hud.GetNodeOrNull<Label>("CanvasLayer/ScoreLabel");
-                            if (label != null) label.Text = "Score: 0";
-                        }
-                    }
-
-                    private void _OnObstacleHit(Node obstacle)
-                    {
-                        _score++;
-                        var hud = GetNodeOrNull<Node2D>("Hud");
-                        if (hud != null)
-                        {
-                            var label = hud.GetNodeOrNull<Label>("CanvasLayer/ScoreLabel");
-                            if (label != null) label.Text = $"Score: {_score}";
-                        }
-                    }
-
-                    public void _OnRestartPressed()
-                    {
-                        GetTree().ReloadCurrentScene();
-                    }
-
-                    public void AddSpawnable(PackedScene spawnableScene)
-                    {
-                        var instance = spawnableScene.Instantiate();
-                        GetNode<Node>("ObstacleContainer").AddChild(instance);
-                    }
-
-                    public Node2D GetLevel()
-                    {
-                        return GetNode<Node2D>("Level");
-                    }
-                }
-                """;
-            }
-            return """
-                using Godot;
-
-                public partial class Main : Node2D
-                {
-                    public override void _Ready()
-                    {
-                        var obstacleContainer = GetNode<Node>("ObstacleContainer");
-                        obstacleContainer.Connect("obstacle_hit", Callable.From(_OnObstacleHit));
-                    }
-
-                    private void _OnObstacleHit(Node obstacle)
-                    {
-                    }
-
-                    public void AddSpawnable(PackedScene spawnableScene)
-                    {
-                        var instance = spawnableScene.Instantiate();
-                        GetNode<Node>("ObstacleContainer").AddChild(instance);
-                    }
-
-                    public Node2D GetLevel()
-                    {
-                        return GetNode<Node2D>("Level");
-                    }
-                }
-                """;
+        if (includeUi)
+        {
+            body.Add("    private UiManager _hud;");
+            body.Add(string.Empty);
         }
+
+        body.Add("    public override void _Ready()");
+        body.Add("    {");
+        body.Add($"        Level = GetNode<{rootType}>(\"Level\");");
+        body.Add($"        ObstacleContainer = GetNode<{rootType}>(\"ObstacleContainer\");");
+        if (includeUi)
+        {
+            body.Add("        _hud = GetNode<UiManager>(\"Hud\");");
+            body.Add("        SetScore(0);");
+        }
+
+        body.Add("    }");
+        body.Add(string.Empty);
+        body.Add("    public Node AddSpawnable(PackedScene spawnableScene)");
+        body.Add("    {");
+        body.Add("        var instance = spawnableScene.Instantiate();");
+        body.Add("        ObstacleContainer.AddChild(instance);");
+        body.Add("        return instance;");
+        body.Add("    }");
+        body.Add(string.Empty);
+        body.Add("    public void SetScore(int value)");
+        body.Add("    {");
+        body.Add("        _score = value;");
+        if (includeUi)
+        {
+            body.Add("        _hud?.UpdateScore(_score);");
+        }
+
+        body.Add("    }");
+        body.Add("}");
+        body.Add(string.Empty);
+
+        return string.Join('\n', body);
     }
 
-    private static string GenerateUiManagerScript(string language, string gameType)
+    private static string GenerateUiManagerScript(string language)
     {
         if (language == "gd")
         {
-            return """
-            extends CanvasLayer
-
-            @onready var score_label: Label = $ScoreLabel
-            @onready var restart_button: Button = $RestartButton
-
-            func _ready() -> void:
-                restart_button.pressed.connect(_on_restart_pressed)
-
-            func update_score(value: int) -> void:
-                score_label.text = "Score: " + str(value)
-
-            func _on_restart_pressed() -> void:
-                get_tree().reload_current_scene()
-            """;
+            return string.Join('\n',
+                "extends CanvasLayer",
+                string.Empty,
+                "@onready var score_label: Label = $ScoreLabel",
+                "@onready var restart_button: Button = $RestartButton",
+                string.Empty,
+                "func _ready() -> void:",
+                "\trestart_button.pressed.connect(_on_restart_pressed)",
+                string.Empty,
+                "func update_score(value: int) -> void:",
+                "\tscore_label.text = \"Score: %d\" % value",
+                string.Empty,
+                "func _on_restart_pressed() -> void:",
+                "\tget_tree().reload_current_scene()",
+                string.Empty);
         }
-        else
-        {
-            return """
-            using Godot;
 
-            public partial class UiManager : CanvasLayer
-            {
-                private Label _scoreLabel;
-                private Button _restartButton;
-
-                public override void _Ready()
-                {
-                    _scoreLabel = GetNode<Label>("ScoreLabel");
-                    _restartButton = GetNode<Button>("RestartButton");
-                    _restartButton.Pressed += _OnRestartPressed;
-                }
-
-                public void UpdateScore(int value)
-                {
-                    _scoreLabel.Text = $"Score: {value}";
-                }
-
-                private void _OnRestartPressed()
-                {
-                    GetTree().ReloadCurrentScene();
-                }
-            }
-            """;
-        }
+        return string.Join('\n',
+            "using Godot;",
+            string.Empty,
+            "public partial class UiManager : CanvasLayer",
+            "{",
+            "    private Label _scoreLabel;",
+            "    private Button _restartButton;",
+            string.Empty,
+            "    public override void _Ready()",
+            "    {",
+            "        _scoreLabel = GetNode<Label>(\"ScoreLabel\");",
+            "        _restartButton = GetNode<Button>(\"RestartButton\");",
+            "        _restartButton.Pressed += OnRestartPressed;",
+            "    }",
+            string.Empty,
+            "    public void UpdateScore(int value)",
+            "    {",
+            "        _scoreLabel.Text = $\"Score: {value}\";",
+            "    }",
+            string.Empty,
+            "    private void OnRestartPressed()",
+            "    {",
+            "        GetTree().ReloadCurrentScene();",
+            "    }",
+            "}",
+            string.Empty);
     }
 
     /// <summary>

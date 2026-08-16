@@ -269,8 +269,7 @@ public static partial class GodotTools
         try
         {
             var properties = await sceneGraphService.GetNodePropertiesAsync(scenePath, nodePath, cancellationToken).ConfigureAwait(false);
-            var dto = properties.ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
-            return new ToolResult(true, $"Returned {dto.Count} propertie(s) for '{nodePath}'.", dto);
+            return new ToolResult(true, $"Returned {properties.Count} propertie(s) for '{nodePath}'.", properties);
         }
         catch (InvalidOperationException ex)
         {

@@ -61,8 +61,8 @@ public interface ISceneGraphService
     /// <param name="scenePath">Scene path containing the node.</param>
     /// <param name="nodePath">Node path to inspect.</param>
     /// <param name="cancellationToken">Cancellation token for cooperative cancellation.</param>
-    /// <returns>A property dictionary for the target node.</returns>
-    Task<IReadOnlyDictionary<string, string>> GetNodePropertiesAsync(string scenePath, string nodePath, CancellationToken cancellationToken = default);
+    /// <returns>A list of property info for the target node.</returns>
+    Task<IReadOnlyList<NodePropertyInfo>> GetNodePropertiesAsync(string scenePath, string nodePath, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Updates only the provided node properties and persists the scene.
